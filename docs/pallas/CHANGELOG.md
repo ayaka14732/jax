@@ -15,6 +15,14 @@ Remember to align the itemized text with the first line of an item within a list
 
 ### TPU
 
+* New features
+
+  * Added support for cumulative reductions inside TensorCore kernels:
+    {func}`jax.numpy.cumsum`, {func}`jax.numpy.cumprod`,
+    {func}`jax.lax.cummax` and {func}`jax.lax.cummin`, including
+    `reverse=True`, for `float32`, `bfloat16` and 8-, 16- and 32-bit
+    integer inputs.
+
 * Deprecations
 
   * Implicit indices in {func}`jax.pallas.tpu.emit_pipeline` are deprecated.

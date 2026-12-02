@@ -2785,8 +2785,12 @@ class OpsTest(PallasBaseTest):
   def test_cumsum(self, dtype, axis):
     self.skip_if_mosaic_gpu()
 
-    if jtu.test_device_matches(["tpu"]):
-      self.skipTest("Not implemented on TPU")
+    if (
+        jtu.test_device_matches(["tpu"])
+        and not self.INTERPRET
+        and dtype == "float16"
+    ):
+      self.skipTest("float16 is not supported on TPU")
 
     m, n = 32, 8
     out_dtype = dtype

@@ -24,6 +24,7 @@ from jax._src import dtypes
 from jax._src import test_util as jtu
 from jax._src import hypothesis_test_util as htu
 from jax._src.pallas import pallas_test_util as ptu
+from jax._src.pallas.mosaic import cumulative as tpu_cumulative
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.dialects import tpu
 import jax.numpy as jnp
@@ -77,6 +78,64 @@ def rand(
         jnp.iinfo(dtype).min, jnp.iinfo(dtype).max, shape, dtype=np.int32
     ).astype(dtype)
   raise NotImplementedError(f"Unsupported random data generation for {dtype=}")
+
+
+def _cumulative_input(shape, dtype, reduce_func):
+  rng = np.random.default_rng(1234)
+  if jnp.issubdtype(dtype, jnp.integer):
+    # Use the full range so that sums and products wrap around, and include
+    # extreme values and bytes of all ones.
+    bits = rng.integers(0, 2**32, shape, dtype=np.uint32)
+    special = np.array(
+        [0x80000000, 0x7FFFFFFF, 0xFFFFFFFF, 0xFF00FF00, 0], np.uint32
+    )
+    bits.reshape(-1)[: special.size] = special[: bits.size]
+    unsigned = jnp.issubdtype(dtype, jnp.unsignedinteger)
+    return bits.view(np.uint32 if unsigned else np.int32).astype(dtype)
+  if reduce_func is lax.cumprod:
+    # Keep the products away from overflow and underflow.
+    return (1 + 0.01 * rng.standard_normal(shape)).astype(dtype)
+  return rng.standard_normal(shape).astype(dtype)
+
+
+# Shapes and axes on both sides of each threshold of the algorithm choice.
+_FANOUT_LANES = tpu_cumulative.FANOUT_MAX_ROTATIONS + 1
+_MATMUL_ROWS = tpu_cumulative.MATMUL_MAX_ROW_BYTES // 4
+_CUMULATIVE_CASES = [
+    ((128,), 0),
+    ((100,), 0),
+    ((3, 5, 7), 0),
+    ((3, 5, 7), 1),
+    ((3, 5, 7), 2),
+    ((8, _FANOUT_LANES), 1),
+    ((8, _FANOUT_LANES + 1), 1),
+    ((13, 200), 0),
+    ((13, 200), 1),
+    ((2, 16, 128), 2),
+    ((8, tpu_cumulative.MATMUL_MIN_LANES - 1), 1),
+    ((8, tpu_cumulative.MATMUL_MIN_LANES), 1),
+    ((_MATMUL_ROWS, 256), 1),
+    ((_MATMUL_ROWS + 8, 256), 1),
+    ((8, tpu_cumulative.LANE_BLOCKS_MIN_LANES - 1), 1),
+    ((8, tpu_cumulative.LANE_BLOCKS_MIN_LANES), 1),
+    ((128, tpu_cumulative.LANE_BLOCKS_MIN_LANES), 1),
+    ((40, 128), 0),
+    ((20, 8, 128), 0),
+    ((6, 8 * (tpu_cumulative.SERIAL_MIN_VREGS - 1), 128), 0),
+    ((6, 8 * tpu_cumulative.SERIAL_MIN_VREGS, 128), 0),
+    ((2, 9, 8, 128), 1),
+]
+
+_CUMULATIVE_ALGORITHM_CASES = {
+    "shift": [((8, 128), 1), ((13, 200), 0)],
+    "fanout": [((3, 100), 1), ((8, 128), 1)],
+    "transpose": [((13, 200), 1), ((2, 16, 136), 2)],
+    "lane_blocks": [((3, 300), 1), ((2, 5, 700), 2)],
+    "sublane_blocks": [((100, 3), 0), ((2, 100, 129), 1)],
+    "serial": [((9, 8, 128), 0), ((3, 9, 5, 7), 1)],
+    "brent_kung": [((33, 1, 4), 0), ((3, 9, 5, 7), 1)],
+    "matmul": [((3, 300), 1), ((2, 16, 256), 2)],
+}
 
 
 @jtu.thread_unsafe_test_class(condition=not htu.hypothesis_is_thread_safe())
@@ -385,6 +444,152 @@ class OpsTest(ptu.PallasTPUTest):
     )(x)
     expected = reduce_func(x, axis, keepdims=True)
     np.testing.assert_array_equal(result, expected)
+
+  def _check_cumulative(self, result, x, reduce_func, axis, reverse):
+    if jnp.issubdtype(x.dtype, jnp.integer) or reduce_func in (
+        lax.cummax,
+        lax.cummin,
+    ):
+      expected = reduce_func(x, axis=axis, reverse=reverse)
+      np.testing.assert_array_equal(result, expected)
+    else:
+      # The kernel accumulates in float32 in a different order from XLA, and
+      # the rounding error grows with the number of terms.
+      expected = reduce_func(
+          x.astype(jnp.float32), axis=axis, reverse=reverse
+      ).astype(x.dtype)
+      if x.dtype == jnp.float32:
+        rtol, atol = 1e-5, 1e-5 * max(1.0, np.sqrt(x.shape[axis]))
+      else:
+        rtol = atol = 1e-2
+      self.assertAllClose(result, expected, atol=atol, rtol=rtol)
+
+  @parameterized.product(
+      reduce_func=[lax.cumsum, lax.cumprod, lax.cummax, lax.cummin],
+      dtype=[jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32],
+      case=_CUMULATIVE_CASES,
+      reverse=[False, True],
+  )
+  def test_cumulative_reduction(self, reduce_func, dtype, case, reverse):
+    in_shape, axis = case
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = reduce_func(x_ref[...], axis=axis, reverse=reverse)
+
+    x = _cumulative_input(in_shape, dtype, reduce_func)
+    result = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(in_shape, dtype)
+    )(x)
+    self._check_cumulative(result, x, reduce_func, axis, reverse)
+
+  @parameterized.product(
+      algorithm_case=[
+          (algorithm, in_shape, axis)
+          for algorithm, cases in _CUMULATIVE_ALGORITHM_CASES.items()
+          for in_shape, axis in cases
+      ],
+      reduce_func=[lax.cumsum, lax.cummax],
+      dtype=[jnp.float32, jnp.int32, jnp.uint32],
+      reverse=[False, True],
+  )
+  def test_cumulative_algorithm(
+      self, algorithm_case, reduce_func, dtype, reverse
+  ):
+    # Runs every algorithm directly, regardless of which shapes it is chosen
+    # for.
+    algorithm, in_shape, axis = algorithm_case
+    if algorithm == "matmul" and (
+        reduce_func is not lax.cumsum or dtype == jnp.float32
+    ):
+      self.skipTest("The MXU is only used for integer sums.")
+    if self.INTERPRET:
+      self.skipTest("The algorithms are only used by the TPU lowering.")
+    op = {lax.cumsum: "sum", lax.cummax: "max"}[reduce_func]
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = tpu_cumulative.cumulative_reduction(
+          op,
+          x_ref[...],
+          axis=axis,
+          reverse=reverse,
+          bits=32,
+          num_sublanes=8,
+          num_lanes=128,
+          algorithm=algorithm,
+      )
+
+    x = _cumulative_input(in_shape, dtype, reduce_func)
+    result = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(in_shape, dtype)
+    )(x)
+    self._check_cumulative(result, x, reduce_func, axis, reverse)
+
+  @parameterized.product(
+      reduce_func=[lax.cumsum, lax.cumprod, lax.cummax, lax.cummin],
+      dtype=[jnp.int16, jnp.int8, jnp.uint16, jnp.uint8],
+      axis=[0, 1, 2],
+      reverse=[False, True],
+  )
+  def test_cumulative_reduction_narrow_int(
+      self, reduce_func, dtype, axis, reverse
+  ):
+    if not self.INTERPRET and not jtu.is_device_tpu_at_least(4):
+      self.skipTest("Requires TPUv4+")
+    in_shape = (2, 32, 256)
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = reduce_func(x_ref[...], axis=axis, reverse=reverse)
+
+    x = _cumulative_input(in_shape, dtype, reduce_func)
+    result = self.pallas_call(
+        kernel, out_shape=jax.ShapeDtypeStruct(in_shape, dtype)
+    )(x)
+    self._check_cumulative(result, x, reduce_func, axis, reverse)
+
+  def test_cumulative_reduction_special_values(self):
+    # NaN and inf only affect the outputs at and after their position.
+    lanes = tpu_cumulative.LANE_BLOCKS_MIN_LANES
+    x = np.ones((8, lanes), np.float32)
+    x[:, 64] = np.nan
+    x[:, 100] = np.inf
+    x[3, 200] = -np.inf
+    x[5, lanes - 300] = np.nan
+    # Slices that are just large enough for the serial scan along a major axis.
+    serial_rows = 8 * tpu_cumulative.SERIAL_MIN_VREGS
+    for reduce_func in (lax.cumsum, lax.cumprod, lax.cummax, lax.cummin):
+      for in_shape, axis, data in (
+          ((8, lanes), 1, x),
+          ((8, 256), 1, x[:, :256].copy()),
+          ((256, 8), 0, x[:, :256].T.copy()),
+          ((8, 32), 1, x[:, 50:82].copy()),
+          ((32, 8, 128), 0,
+           x.reshape(8, 16, 128).transpose(1, 0, 2).repeat(2, axis=0)),
+          ((8, serial_rows, 128), 0, np.resize(x, (8, serial_rows, 128))),
+      ):
+        for reverse in (False, True):
+
+          def kernel(x_ref, o_ref):
+            o_ref[...] = reduce_func(x_ref[...], axis=axis, reverse=reverse)
+
+          result = self.pallas_call(
+              kernel, out_shape=jax.ShapeDtypeStruct(in_shape, jnp.float32)
+          )(data)
+          np.testing.assert_array_equal(
+              result, reduce_func(data, axis=axis, reverse=reverse)
+          )
+
+  def test_cumulative_reduction_unsupported_dtype(self):
+    if self.INTERPRET:
+      self.skipTest("Interpret mode supports all dtypes.")
+
+    def kernel(x_ref, o_ref):
+      o_ref[...] = lax.cumsum(x_ref[...], axis=1)
+
+    x = jnp.ones((16, 128), jnp.float16)
+    with self.assertRaisesRegex(
+        NotImplementedError, "Cumulative reductions over float16"
+    ):
+      self.pallas_call(kernel, out_shape=x)(x)
 
   @parameterized.product(
       axis=[0, 1, 2],
@@ -1681,6 +1886,99 @@ class OpsTest(ptu.PallasTPUTest):
 
     result = self.pallas_call(kernel, out_shape=x)(x)
     np.testing.assert_array_equal(result, x)
+
+
+class CumulativeAlgorithmTest(jtu.JaxTestCase):
+  """Checks which algorithm is chosen on each side of the thresholds."""
+
+  def _choose(self, op, dtype, shape, axis, bits=32):
+    return tpu_cumulative.choose_algorithm(
+        op, np.dtype(dtype), shape, axis, bits=bits, num_sublanes=8,
+        num_lanes=128,
+    )
+
+  def test_lanes(self):
+    rotations = tpu_cumulative.FANOUT_MAX_ROTATIONS
+    # One vreg per column of lanes.
+    self.assertEqual(
+        self._choose("max", np.float32, (8, rotations + 1), 1), "fanout"
+    )
+    self.assertEqual(
+        self._choose("max", np.float32, (8, rotations + 2), 1), "transpose"
+    )
+    # Two vregs per column of lanes.
+    self.assertEqual(
+        self._choose("max", np.float32, (16, rotations // 2 + 1), 1), "fanout"
+    )
+    self.assertEqual(
+        self._choose("max", np.float32, (16, rotations // 2 + 2), 1),
+        "transpose",
+    )
+    lanes = tpu_cumulative.LANE_BLOCKS_MIN_LANES
+    self.assertEqual(
+        self._choose("sum", np.float32, (8, lanes), 1), "lane_blocks"
+    )
+    self.assertEqual(
+        self._choose("sum", np.float32, (2, 60, lanes), 2), "lane_blocks"
+    )
+    self.assertEqual(
+        self._choose("sum", np.float32, (8, lanes - 1), 1), "transpose"
+    )
+    self.assertEqual(
+        self._choose("sum", np.float32, (128, lanes), 1), "transpose"
+    )
+
+  def test_lanes_matmul(self):
+    lanes = tpu_cumulative.MATMUL_MIN_LANES
+    rows = tpu_cumulative.MATMUL_MAX_ROW_BYTES // 4
+    self.assertEqual(self._choose("sum", np.int32, (8, lanes), 1), "matmul")
+    self.assertEqual(self._choose("sum", np.uint32, (rows, lanes), 1), "matmul")
+    self.assertNotEqual(
+        self._choose("sum", np.int32, (rows + 8, lanes), 1), "matmul"
+    )
+    total = tpu_cumulative.MATMUL_MAX_BYTES // (4 * rows)
+    self.assertEqual(self._choose("sum", np.int32, (rows, total), 1), "matmul")
+    self.assertNotEqual(
+        self._choose("sum", np.int32, (rows, total + 128), 1), "matmul"
+    )
+    # 8-bit integers use the MXU whatever the number of rows.
+    self.assertEqual(
+        self._choose("sum", np.int32, (1024, lanes), 1, bits=8), "matmul"
+    )
+    self.assertEqual(
+        self._choose("sum", np.int32, (2 * rows, lanes), 1, bits=16), "matmul"
+    )
+    self.assertNotEqual(
+        self._choose("sum", np.int32, (8, lanes - 1), 1), "matmul"
+    )
+    self.assertNotEqual(self._choose("sum", np.float32, (8, lanes), 1), "matmul")
+    self.assertNotEqual(self._choose("max", np.int32, (8, lanes), 1), "matmul")
+    # Rows that cannot be merged without changing the layout.
+    self.assertNotEqual(
+        self._choose("sum", np.int32, (2, 3, lanes), 2), "matmul"
+    )
+
+  def test_sublanes(self):
+    for n in (1, 8, 9, 1024):
+      self.assertEqual(
+          self._choose("sum", np.float32, (n, 128), 0), "sublane_blocks"
+      )
+
+  def test_major(self):
+    vregs = tpu_cumulative.SERIAL_MIN_VREGS
+    self.assertEqual(
+        self._choose("sum", np.float32, (64, vregs * 8, 128), 0), "serial"
+    )
+    self.assertEqual(
+        self._choose("sum", np.float32, (64, vregs * 8 - 8, 128), 0),
+        "brent_kung",
+    )
+    self.assertEqual(
+        self._choose("sum", np.float32, (64, vregs, 8, 128), 0), "serial"
+    )
+    self.assertEqual(
+        self._choose("sum", np.float32, (64, 1, 128), 0), "brent_kung"
+    )
 
 
 class ConvTest(ptu.PallasTPUTest):

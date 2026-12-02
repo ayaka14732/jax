@@ -68,6 +68,7 @@ from jax._src.pallas import primitives
 from jax._src.pallas import utils as pallas_utils
 from jax._src.pallas.fuser import custom_fusion_lib
 from jax._src.pallas.mosaic import core as tpu_core
+from jax._src.pallas.mosaic import cumulative as tpu_cumulative
 from jax._src.pallas.mosaic import error_handling
 from jax._src.pallas.mosaic import primitives as tpu_primitives
 from jax._src.pallas.mosaic import random as pl_random
@@ -3073,6 +3074,59 @@ def _reduce_or_lowering_rule(ctx: LoweringRuleContext, x, *, axes):
     return jnp.max(float_arg, axis=axes) > 0.0
   proxy_lowering = lower_fun(_proxy_reduce)
   return proxy_lowering(ctx, x, axes=axes)
+
+
+def _cumulative_reduction_lowering_rule(
+    op: str,
+    ctx: LoweringRuleContext,
+    x,
+    *,
+    axis: int,
+    reverse: bool,
+):
+  (x_aval,) = ctx.avals_in
+  dtype = x_aval.dtype
+  if dtype == jnp.float32 or dtype == jnp.bfloat16:
+    # Accumulate bfloat16 in float32 and round once at the end.
+    compute_dtype = jnp.float32
+  elif dtype in (jnp.int32, jnp.int16, jnp.int8):
+    # Narrower integers wrap around to the same bits after truncation.
+    compute_dtype = jnp.int32
+  elif dtype in (jnp.uint32, jnp.uint16, jnp.uint8):
+    compute_dtype = jnp.uint32
+  else:
+    raise NotImplementedError(
+        f"Cumulative reductions over {dtype} are not supported on TPU."
+    )
+  info = tpu_info.get_tpu_info()
+
+  def _scan(x, *, axis, reverse):
+    y = tpu_cumulative.cumulative_reduction(
+        op,
+        x.astype(compute_dtype),
+        axis=axis,
+        reverse=reverse,
+        bits=dtypes.itemsize_bits(dtype),
+        num_sublanes=info.num_sublanes,
+        num_lanes=info.num_lanes,
+    )
+    return y.astype(dtype)
+
+  return lower_fun(_scan)(ctx, x, axis=axis, reverse=reverse)
+
+
+register_lowering_rule(lax.cumsum_p)(
+    functools.partial(_cumulative_reduction_lowering_rule, "sum")
+)
+register_lowering_rule(lax.cumprod_p)(
+    functools.partial(_cumulative_reduction_lowering_rule, "prod")
+)
+register_lowering_rule(lax.cummax_p)(
+    functools.partial(_cumulative_reduction_lowering_rule, "max")
+)
+register_lowering_rule(lax.cummin_p)(
+    functools.partial(_cumulative_reduction_lowering_rule, "min")
+)
 
 
 @register_lowering_rule(state_primitives.broadcast_to_p)

@@ -44,6 +44,16 @@ pytype_strict_library(
 )
 
 pytype_strict_library(
+    name = "cumulative",
+    srcs = ["cumulative.py"],
+    deps = [
+        ":primitives",
+        "//jax",
+        "//jax/_src:typing",
+    ] + py_deps("numpy"),
+)
+
+pytype_strict_library(
     name = "error_handling",
     srcs = ["error_handling.py"],
     deps = [
@@ -115,6 +125,7 @@ pytype_strict_library(
     ] + jax_visibility("pallas/mosaic/lowering"),
     deps = [
         ":core",
+        ":cumulative",
         ":error_handling",
         ":primitives",
         ":random",
